@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent bus",
+    "description": "Relay messages between independent Sessions, publish temporary global Notices, and maintain an explicit standing Policy without waking idle Agents.",
+    "detail": "docs/DETAIL.md"
+  }
+}

@@ -1,0 +1,13 @@
+- insert:
+    - id: dsh-agent-bus
+      name: 'dsh-agent-bus'
+      config:
+        enabled: true
+        relayScope: all
+        maxNoticeChars: 4000
+        maxPolicyChars: 8000
+        maxRelayChars: 16000
+        maxSessions: 50
+        maxRelays: 200
+        maxActiveNotices: 20
+        maxNoticeContextChars: 16000

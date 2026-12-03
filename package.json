@@ -1,0 +1,58 @@
+{
+  "name": "dsh-agent-bus",
+  "version": "0.1.1",
+  "private": true,
+  "description": "Relay, temporary Notice, and explicit Policy channels for DeepSeek Harness Agents.",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./bus": "./bus.js",
+    "./store": "./store.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "bus.js",
+    "store.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs",
+    "tests",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "BSD-3-Clause",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "plugin",
+    "agent",
+    "messaging",
+    "relay",
+    "notice",
+    "policy"
+  ],
+  "homepage": "https://github.com/Mizar-Silexeth/dsh-agent-bus#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Mizar-Silexeth/dsh-agent-bus.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Mizar-Silexeth/dsh-agent-bus/issues"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check index.js && node --check bus.js && node --check store.js",
+    "verify": "bash scripts/verify.sh"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
