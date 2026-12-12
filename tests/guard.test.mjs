@@ -308,7 +308,7 @@ test('normal 42-target recovery fan-out inside five minutes remains allowed', ()
       messageClass: 'message',
     }))
   }
-  // Policy reversal after L-2026-12-07-02: mass fan-out is exactly the incident
+  // Policy reversal after a local incident id (withheld): mass fan-out is exactly the incident
   // shape; even a legitimate-looking recovery burst must now be refused (the
   // owner, not an agent, broadcasts).
   const result = evaluate(state, { text: 'resume 42' })
