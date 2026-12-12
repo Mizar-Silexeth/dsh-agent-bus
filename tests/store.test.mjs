@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -70,9 +70,24 @@ test('corrupt state is backed up and replaced by a clean state', async t => {
   const warnings = []
   const store = createBusStore(filePath, { onWarning: message => warnings.push(message) })
   assert.deepEqual(store.getState(), emptyBusState())
+  assert.equal(store.isDegraded(), true)
   assert.equal(warnings.length, 2)
   const files = await readdir(root)
   assert.equal(files.some(file => file.includes('.corrupt-')), true)
+  await store.close()
+})
+
+test('runtime state deletion degrades guards instead of resetting them silently', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-bus-store-delete-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const filePath = path.join(root, 'state.json')
+  const warnings = []
+  const store = createBusStore(filePath, { onWarning: message => warnings.push(message) })
+  await store.mutate(draft => { draft.policy = { id: 'p1', text: 'keep', createdAt: 1, updatedAt: 1, createdBy: 'owner' } })
+  await unlink(filePath)
+  assert.deepEqual(store.getState(), emptyBusState())
+  assert.equal(store.isDegraded(), true)
+  assert.equal(warnings.some(message => message.includes('disappeared')), true)
   await store.close()
 })
 

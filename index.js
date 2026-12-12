@@ -14,14 +14,23 @@ import {
   boundedTimerDelay,
   createNotice,
   createPolicy,
+  createRelayAckMessage,
   createRelayMessage,
   noticeUsage,
   parseDuration,
   publicBusState,
   renderNotices,
   renderPolicy,
+  renderRelayProtocol,
   requireText,
 } from './bus.js'
+import {
+  classifyRelayText,
+  createSilence,
+  evaluateRelayGuard,
+  normalizeGuardConfig,
+  relayContentHash,
+} from './guard.js'
 import { createBusStore } from './store.js'
 
 export const inject = [
@@ -131,11 +140,13 @@ export function apply(ctx, config = {}) {
   const maxPolicyChars = integer(config.maxPolicyChars, 8_000, 1, 32_000)
   const maxRelayChars = integer(config.maxRelayChars, 16_000, 1, 64_000)
   const maxSessions = integer(config.maxSessions, 50, 1, 200)
-  const maxRelays = integer(config.maxRelays, 200, 20, 2_000)
+  const maxRelays = integer(config.maxRelays, 200, 200, 10_000)
   const maxActiveNotices = integer(config.maxActiveNotices, 20, 1, 200)
   const maxNoticeContextChars = integer(config.maxNoticeContextChars, 16_000, 1, 64_000)
+  const guardConfig = normalizeGuardConfig(config)
   const disposers = []
   const unsettledReceipts = new Map()
+  const unsettledFingerprints = new Map()
   let disposed = false
   let expiryTimer
 
@@ -213,8 +224,16 @@ export function apply(ctx, config = {}) {
     text: () => renderNotices(store.getState().notices),
   }))
 
+  disposers.push(ctx.systemPrompt.context({
+    name: 'agent-bus:relay-protocol',
+    order: ctx.systemPrompt.getContextOrder('APPROVAL_POLICY') + 10,
+    required: true,
+    interpolate: false,
+    text: () => renderRelayProtocol(),
+  }))
+
   disposers.push(ctx.commands.register({
-    definitionId: 'dsh-agent-bus/notice',
+    definitionId: '@local/dsh-agent-bus/notice',
     name: 'notice',
     description: 'Publish a temporary global notice to all Agents without waking them',
     input: { hint: '<duration> <text> | list | clear <id|all>' },
@@ -284,7 +303,7 @@ export function apply(ctx, config = {}) {
   }))
 
   disposers.push(ctx.commands.register({
-    definitionId: 'dsh-agent-bus/policy',
+    definitionId: '@local/dsh-agent-bus/policy',
     name: 'policy',
     description: 'Publish or clear the explicit standing global policy',
     input: { hint: '<text> | list | clear' },
@@ -325,7 +344,7 @@ export function apply(ctx, config = {}) {
   }))
 
   disposers.push(ctx.commands.register({
-    definitionId: 'dsh-agent-bus/status',
+    definitionId: '@local/dsh-agent-bus/status',
     name: 'agentbus',
     description: 'Show active notices, policy, recent Relay receipts, and audit events',
     input: { hint: 'status | help' },
@@ -431,7 +450,7 @@ export function apply(ctx, config = {}) {
 
   disposers.push(ctx.tools.register({
     name: 'relay_message',
-    description: 'Send an addressed message to another visible independent Session. queue and steer wake an idle target; inject only adds context for its next step.',
+    description: 'Send an addressed message to another visible independent Session. Defaults to inject; queue and steer wake an idle target. While the bus runs in sealed mode (the shipped default after the 2026-12-07 broadcast incident) every call is refused with reason relay-message-sealed. In limited mode: pure acknowledgements, duplicates, rate-limit bursts, broadcasts, and silenced directions are blocked.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -439,7 +458,7 @@ export function apply(ctx, config = {}) {
       properties: {
         target_session_id: { type: 'string', description: 'Exact target Session id from relay_sessions.' },
         message: { type: 'string', description: 'Message text to deliver.' },
-        delivery: { type: 'string', enum: ['queue', 'steer', 'inject'], description: 'Delivery mode. Defaults to queue.' },
+        delivery: { type: 'string', enum: ['queue', 'steer', 'inject'], description: 'Delivery mode. Defaults to inject; queue and steer wake the target.' },
         request_id: { type: 'string', description: 'Optional caller-minted idempotency key. Reuse it only when retrying the same Relay.' },
       },
     },
@@ -449,6 +468,9 @@ export function apply(ctx, config = {}) {
       required: ['accepted', 'relayId', 'messageId', 'targetSessionId', 'delivery', 'auditPersisted'],
       properties: {
         accepted: { type: 'boolean' },
+        blocked: { type: 'boolean' },
+        reason: { type: 'string' },
+        duplicateOf: { type: 'string' },
         relayId: { type: 'string' },
         messageId: { type: 'string' },
         targetSessionId: { type: 'string' },
@@ -461,9 +483,31 @@ export function apply(ctx, config = {}) {
       throwIfAborted(exec.signal)
       const targetId = requireText(args.target_session_id, 'target_session_id', 512)
       const text = requireText(args.message, 'message', maxRelayChars)
-      const delivery = args.delivery ?? 'queue'
+      const delivery = args.delivery ?? guardConfig.defaultDelivery
       if (!['queue', 'steer', 'inject'].includes(delivery)) throw new Error('delivery must be queue, steer, or inject')
       if (targetId === String(sender.id)) throw new Error('Relay target must be a different Session')
+
+      // Hard seal (default): refuse before any visibility lookup, reservation, or wake.
+      if (guardConfig.relayMessageMode === 'sealed') {
+        await store.mutate(draft => {
+          appendEvent(draft, 'relay.blocked', sender.id, {
+            id: `relay-sealed-${randomUUID()}`,
+            to: targetId,
+            delivery,
+            reason: 'relay-message-sealed',
+          })
+        }).catch(() => {})
+        return {
+          accepted: false,
+          blocked: true,
+          reason: 'relay-message-sealed: Cross-session Relay is sealed by owner policy. Do not send to, wake, steer, or inject into any other conversation. End your turn and report to your own user instead. Do not retry and do not seek side channels (task board reruns, GUI automation, teammate tools). Only the owner can unseal.',
+          relayId: '',
+          messageId: '',
+          targetSessionId: targetId,
+          delivery,
+          auditPersisted: true,
+        }
+      }
 
       const visible = await visibleSessions(exec.signal)
       const targetSummary = visible.find(item => String(item.sessionId) === targetId)
@@ -485,15 +529,29 @@ export function apply(ctx, config = {}) {
       if (explicitRequestId !== undefined && explicitRequestId.length > 512) {
         throw new Error('request_id must be at most 512 characters')
       }
-      const digest = createHash('sha256')
-        .update(JSON.stringify([String(sender.id), targetId, delivery, text, String(exec.callId ?? '')]))
+      const contentHash = relayContentHash(text)
+      const requestFingerprint = createHash('sha256')
+        .update(JSON.stringify([String(sender.id), targetId, delivery, contentHash]))
         .digest('hex')
-      const requestId = explicitRequestId ?? `relay-${digest}`
+      const digest = createHash('sha256')
+        .update(JSON.stringify([String(sender.id), targetId, delivery, contentHash, String(exec.callId ?? '')]))
+        .digest('hex')
+      const requestId = explicitRequestId === undefined ? `relay-${digest}` : `${sender.id}:${explicitRequestId}`
+      const matchesRequest = relay => relay.id === requestId
+        || (explicitRequestId !== undefined && relay.clientRequestId === explicitRequestId && relay.from === String(sender.id))
 
       const memoryReceipt = unsettledReceipts.get(requestId)
-      if (memoryReceipt !== undefined) return memoryReceipt
+      if (memoryReceipt !== undefined) {
+        if (unsettledFingerprints.get(requestId) !== requestFingerprint) {
+          throw new Error('Relay request_id conflicts with a different payload, target, or delivery mode')
+        }
+        return memoryReceipt
+      }
 
-      const prior = store.getState().relays.find(relay => relay.id === requestId)
+      const prior = store.getState().relays.find(matchesRequest)
+      if (prior !== undefined && prior.requestFingerprint !== undefined && prior.requestFingerprint !== requestFingerprint) {
+        throw new Error('Relay request_id conflicts with a different payload, target, or delivery mode')
+      }
       if (prior?.status === 'accepted') {
         return {
           accepted: true,
@@ -520,6 +578,29 @@ export function apply(ctx, config = {}) {
         throw new Error('Relay receipt is stale after a pending timeout; check the target and retry with a new request_id')
       }
 
+      if (delivery === 'inject' && ctx.agents.get(targetId) === undefined) {
+        await store.mutate(draft => {
+          appendEvent(draft, 'relay.blocked', sender.id, {
+            id: requestId,
+            to: targetId,
+            delivery,
+            reason: 'target-not-live',
+            contentHash,
+            requestFingerprint,
+          })
+        })
+        return {
+          accepted: false,
+          blocked: true,
+          reason: 'target-not-live',
+          relayId: requestId,
+          messageId: '',
+          targetSessionId: targetId,
+          delivery,
+          auditPersisted: true,
+        }
+      }
+
       throwIfAborted(exec.signal)
       const title = await ctx.sessionQuery.readTitle(sender.id, exec.signal).catch(() => undefined)
       const senderName = title?.title ?? String(sender.id)
@@ -530,27 +611,153 @@ export function apply(ctx, config = {}) {
         senderName,
         text,
       })
-      const relay = {
-        id: requestId,
-        from: String(sender.id),
-        to: targetId,
-        delivery,
-        status: 'pending',
-        messageId,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      }
-      await store.mutate(draft => {
+
+      // Reserve and guard in one serialized state mutation. This closes the
+      // check-then-act race where two different request ids could both pass.
+      const reservation = await store.mutate(draft => {
+        const existing = draft.relays.find(matchesRequest)
+        if (existing !== undefined && existing.requestFingerprint !== undefined && existing.requestFingerprint !== requestFingerprint) {
+          const error = new Error('Relay request_id conflicts with a different payload, target, or delivery mode')
+          error.code = 'RELAY_REQUEST_CONFLICT'
+          throw error
+        }
+        if (existing?.status === 'accepted') return { kind: 'accepted', relay: existing }
+        if (existing?.status === 'pending') {
+          if (Date.now() - existing.updatedAt <= RELAY_PENDING_STALE_MS) return { kind: 'pending' }
+          existing.status = 'failed'
+          existing.error = 'pending-timeout'
+          existing.updatedAt = Date.now()
+          appendEvent(draft, 'relay.stale', sender.id, { id: requestId })
+          return { kind: 'stale' }
+        }
+
+        const now = Date.now()
+        if (store.isDegraded()) {
+          const guard = {
+            blocked: true,
+            reason: 'guard-state-unavailable',
+            messageClass: classifyRelayText(text),
+            contentHash,
+          }
+          appendEvent(draft, 'relay.blocked', sender.id, {
+            id: requestId,
+            to: targetId,
+            delivery,
+            reason: guard.reason,
+            contentHash,
+            messageClass: guard.messageClass,
+          })
+          return { kind: 'blocked', guard }
+        }
+        const guard = evaluateRelayGuard({
+          state: draft,
+          config: guardConfig,
+          senderId: String(sender.id),
+          targetId,
+          delivery,
+          text,
+          now,
+        })
+        if (guard.blocked) {
+          appendEvent(draft, 'relay.blocked', sender.id, {
+            id: requestId,
+            to: targetId,
+            delivery,
+            reason: guard.reason,
+            duplicateOf: guard.duplicateOf,
+            contentHash: guard.contentHash,
+            messageClass: guard.messageClass,
+          })
+          if (guard.reason === 'pair-loop-cooldown') {
+            const pair = [
+              createSilence({
+                id: `silence-${randomUUID()}`,
+                from: String(sender.id),
+                to: targetId,
+                reason: 'pair-loop-cooldown',
+                now,
+                ttlMs: guardConfig.loopCooldownMs,
+              }),
+              createSilence({
+                id: `silence-${randomUUID()}`,
+                from: targetId,
+                to: String(sender.id),
+                reason: 'pair-loop-cooldown',
+                now,
+                ttlMs: guardConfig.loopCooldownMs,
+              }),
+            ]
+            draft.silences = [...(draft.silences ?? []), ...pair]
+            appendEvent(draft, 'relay.silence', sender.id, {
+              to: targetId,
+              reason: 'pair-loop-cooldown',
+              expiresAt: pair[0].expiresAt,
+            })
+          }
+          return { kind: 'blocked', guard }
+        }
+
         draft.relays = draft.relays.filter(item => item.id !== requestId)
-        draft.relays.push(relay)
+        draft.relays.push({
+          id: requestId,
+          from: String(sender.id),
+          to: targetId,
+          delivery,
+          status: 'pending',
+          messageId,
+          contentHash,
+          messageClass: guard.messageClass,
+          chars: text.length,
+          requestFingerprint,
+          clientRequestId: explicitRequestId,
+          createdAt: now,
+          updatedAt: now,
+        })
         appendEvent(draft, 'relay.pending', sender.id, { id: requestId, to: targetId, delivery })
+        return { kind: 'reserved', guard }
       })
+
+      if (reservation.kind === 'accepted') {
+        const accepted = reservation.relay
+        return {
+          accepted: true,
+          relayId: accepted.id,
+          messageId: accepted.messageId,
+          targetSessionId: accepted.to,
+          delivery: accepted.delivery,
+          auditPersisted: true,
+        }
+      }
+      if (reservation.kind === 'pending') throw new Error('this Relay request is already in progress')
+      if (reservation.kind === 'stale') {
+        throw new Error('Relay receipt is stale after a pending timeout; check the target and retry with a new request_id')
+      }
+      if (reservation.kind === 'blocked') {
+        return {
+          accepted: false,
+          blocked: true,
+          reason: reservation.guard.reason === 'relay-message-sealed'
+            ? 'relay-message-sealed: Cross-session Relay is sealed by owner policy. Do not send to, wake, steer, or inject into any other conversation. End your turn and report to your own user instead. Do not retry and do not seek side channels (task board reruns, GUI automation, teammate tools). Only the owner can unseal.'
+            : reservation.guard.reason,
+          ...(reservation.guard.duplicateOf === undefined ? {} : { duplicateOf: reservation.guard.duplicateOf }),
+          relayId: requestId,
+          messageId: '',
+          targetSessionId: targetId,
+          delivery,
+          auditPersisted: true,
+        }
+      }
 
       let target
       try {
         throwIfAborted(exec.signal)
         target = ctx.agents.get(targetId)
         if (target === undefined) {
+          if (delivery === 'inject') {
+            const error = new Error('target Session is no longer live')
+            error.code = 'RELAY_TARGET_NOT_LIVE'
+            throw error
+          }
           const resolved = await ctx.sessionController.resolveAgent(targetId)
           throwIfAborted(exec.signal)
           if ('error' in resolved) throw new Error(`target Session cannot be resumed: ${resolved.error.code}`)
@@ -569,6 +776,18 @@ export function apply(ctx, config = {}) {
           }
           appendEvent(draft, 'relay.failed', sender.id, { id: requestId, error: row?.error ?? String(error) })
         }).catch(auditError => ctx.logger?.warn?.(`agent-bus: failed to record Relay failure: ${String(auditError)}`))
+        if (error?.code === 'RELAY_TARGET_NOT_LIVE') {
+          return {
+            accepted: false,
+            blocked: true,
+            reason: 'target-not-live',
+            relayId: requestId,
+            messageId,
+            targetSessionId: targetId,
+            delivery,
+            auditPersisted: true,
+          }
+        }
         throw error
       }
 
@@ -582,19 +801,208 @@ export function apply(ctx, config = {}) {
       }
       try {
         await store.mutate(draft => {
+          const now = Date.now()
           const row = draft.relays.find(item => item.id === requestId)
           if (row !== undefined) {
             row.status = 'accepted'
-            row.updatedAt = Date.now()
+            row.updatedAt = now
+            if (row.messageClass === 'silence') {
+              const silence = createSilence({
+                id: `silence-${randomUUID()}`,
+                from: targetId,
+                to: String(sender.id),
+                reason: 'relay-stop-directive',
+                now,
+                ttlMs: guardConfig.silenceMs,
+              })
+              draft.silences = [
+                ...(draft.silences ?? []).filter(item => !(item.from === silence.from && item.to === silence.to)),
+                silence,
+              ]
+              appendEvent(draft, 'relay.silence', sender.id, {
+                to: targetId,
+                reason: silence.reason,
+                expiresAt: silence.expiresAt,
+              })
+            }
           }
           appendEvent(draft, 'relay.accepted', sender.id, { id: requestId, messageId, to: targetId, delivery })
         })
       } catch (error) {
         receipt.auditPersisted = false
         unsettledReceipts.set(requestId, receipt)
+        unsettledFingerprints.set(requestId, requestFingerprint)
         ctx.logger?.warn?.(`agent-bus: Relay delivered but audit update failed: ${String(error)}`)
       }
       return receipt
+    },
+  }))
+
+  disposers.push(ctx.tools.register({
+    name: 'relay_ack',
+    description: 'Record a structured, non-waking Relay acknowledgement or decision. Duplicate decisions are idempotent; conflicting decisions for the same request are rejected.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['target_session_id', 'request_id', 'decision'],
+      properties: {
+        target_session_id: { type: 'string', description: 'Exact target Session id from relay_sessions.' },
+        request_id: { type: 'string', description: 'Relay request being acknowledged.' },
+        decision: { type: 'string', enum: ['accepted', 'rejected', 'stopped', 'done', 'needs-info'] },
+        note: { type: 'string', description: 'Optional short structured note; never wakes the target.' },
+      },
+    },
+    output: jsonOutput({
+      type: 'object',
+      additionalProperties: false,
+      required: ['accepted', 'ackId', 'targetSessionId', 'requestId', 'decision', 'delivered', 'auditPersisted'],
+      properties: {
+        accepted: { type: 'boolean' },
+        blocked: { type: 'boolean' },
+        reason: { type: 'string' },
+        ackId: { type: 'string' },
+        targetSessionId: { type: 'string' },
+        requestId: { type: 'string' },
+        decision: { type: 'string', enum: ['accepted', 'rejected', 'stopped', 'done', 'needs-info'] },
+        delivered: { type: 'boolean' },
+        auditPersisted: { type: 'boolean' },
+      },
+    }),
+    async execute(args, exec) {
+      const sender = callingAgent(exec, 'relay_ack')
+      throwIfAborted(exec.signal)
+      const targetId = requireText(args.target_session_id, 'target_session_id', 512)
+      const requestId = requireText(args.request_id, 'request_id', 512)
+      const decision = args.decision
+      if (!['accepted', 'rejected', 'stopped', 'done', 'needs-info'].includes(decision)) {
+        throw new Error('decision must be accepted, rejected, stopped, done, or needs-info')
+      }
+      const note = typeof args.note === 'string' && args.note.trim().length > 0 ? args.note.trim() : undefined
+      if (note !== undefined && note.length > 1_000) throw new Error('note must be at most 1000 characters')
+      if (targetId === String(sender.id)) throw new Error('Relay acknowledgement target must be a different Session')
+
+      const visible = await visibleSessions(exec.signal)
+      const targetSummary = visible.find(item => String(item.sessionId) === targetId)
+      if (targetSummary === undefined) throw new Error(`target Session not found or not visible: ${targetId}`)
+      if (targetSummary.origin === 'subagent') {
+        throw new Error('subagent Sessions use subagent messaging; Relay targets independent ordinary Sessions')
+      }
+      if (relayScope === 'workspace') {
+        const senderCwd = ctx.workingDirectory.get(sender.session)
+        const targetCwd = await effectiveCwd(targetId, undefined, exec.signal)
+        if (!sameWorkspace(targetCwd, senderCwd)) {
+          throw new Error('target Session is outside the caller workspace; relayScope is workspace')
+        }
+      }
+
+      const key = `${sender.id}:${targetId}:${requestId}`
+      const fingerprint = createHash('sha256')
+        .update(JSON.stringify([String(sender.id), targetId, requestId, decision, note ?? '']))
+        .digest('hex')
+      const prior = store.getState().acks.find(ack => ack.id === key)
+      if (prior !== undefined && prior.fingerprint !== undefined && prior.fingerprint !== fingerprint) {
+        throw new Error('Relay acknowledgement conflicts with a different decision or note for the same request')
+      }
+      if (prior !== undefined) {
+        return {
+          accepted: true,
+          ackId: prior.id,
+          targetSessionId: prior.to,
+          requestId: prior.requestId,
+          decision: prior.decision,
+          delivered: prior.delivered ?? false,
+          auditPersisted: true,
+        }
+      }
+
+      const reservation = await store.mutate(draft => {
+        const now = Date.now()
+        const existing = draft.acks.find(ack => ack.id === key)
+        if (existing !== undefined) {
+          if (existing.fingerprint !== undefined && existing.fingerprint !== fingerprint) {
+            const error = new Error('Relay acknowledgement conflicts with a different decision or note for the same request')
+            error.code = 'RELAY_ACK_CONFLICT'
+            throw error
+          }
+          return { kind: 'existing', ack: existing }
+        }
+        const recent = draft.acks.filter(ack => ack.from === String(sender.id) && ack.createdAt >= now - guardConfig.ackWindowMs)
+        if (recent.length >= guardConfig.maxAcksPerWindow) {
+          appendEvent(draft, 'relay.ack_blocked', sender.id, { to: targetId, requestId, decision, reason: 'ack-rate-limit' })
+          return { kind: 'blocked' }
+        }
+        const recentPairAcks = recent.filter(ack => ack.to === targetId)
+        if (recentPairAcks.length >= guardConfig.maxPairAcksPerWindow) {
+          appendEvent(draft, 'relay.ack_blocked', sender.id, { to: targetId, requestId, decision, reason: 'ack-pair-rate-limit' })
+          return { kind: 'blocked' }
+        }
+        const ack = {
+          id: key,
+          from: String(sender.id),
+          to: targetId,
+          requestId,
+          decision,
+          note,
+          fingerprint,
+          delivered: false,
+          createdAt: now,
+        }
+        draft.acks.push(ack)
+        appendEvent(draft, 'relay.ack', sender.id, { id: key, to: targetId, requestId, decision })
+        return { kind: 'reserved', ack }
+      })
+
+      if (reservation.kind === 'blocked') {
+        return {
+          accepted: false,
+          blocked: true,
+          reason: 'ack-rate-limit',
+          ackId: key,
+          targetSessionId: targetId,
+          requestId,
+          decision,
+          delivered: false,
+          auditPersisted: true,
+        }
+      }
+
+      const ack = reservation.ack
+      let delivered = ack.delivered ?? false
+      if (!delivered) {
+        const target = ctx.agents.get(targetId)
+        if (target !== undefined) {
+          try {
+            const title = await ctx.sessionQuery.readTitle(sender.id, exec.signal).catch(() => undefined)
+            const message = createRelayAckMessage({
+              messageId: `relay-ack-${randomUUID()}`,
+              senderSessionId: String(sender.id),
+              senderName: title?.title ?? String(sender.id),
+              requestId,
+              decision,
+              note,
+            })
+            target.inject(message)
+            delivered = true
+            await store.mutate(draft => {
+              const row = draft.acks.find(item => item.id === key)
+              if (row !== undefined) row.delivered = true
+              appendEvent(draft, 'relay.ack_delivered', sender.id, { id: key, to: targetId, requestId, decision })
+            })
+          } catch (error) {
+            ctx.logger?.warn?.(`agent-bus: failed to inject structured Relay acknowledgement: ${String(error)}`)
+          }
+        }
+      }
+
+      return {
+        accepted: true,
+        ackId: ack.id,
+        targetSessionId: ack.to,
+        requestId: ack.requestId,
+        decision: ack.decision,
+        delivered,
+        auditPersisted: true,
+      }
     },
   }))
 

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Agent 总线",
-    "description": "在独立会话之间 Relay 消息、发布短期全局 Notice、维护明确发布的长期 Policy；Notice 与 Policy 不唤醒空闲 Agent。",
+    "description": "在独立会话之间传递可执行 Relay 消息并内置反垃圾护栏，发布短期全局 Notice、维护明确发布的长期 Policy；Notice 与 Policy 不唤醒空闲 Agent。",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -54,6 +54,23 @@ Reimplement a narrow DSH-native bus:
 - A small atomic JSON store keeps notices, policy, and relay receipts across restarts.
 - No HTTP server, SSE, browser extension, external database, or new agent runtime is introduced.
 
+## Anti-spam guard prior art
+
+Date: 2026-12-06
+
+Requirement words: `idempotency key`, `content fingerprint deduplication`, `sliding window rate limit`, `circuit breaker`, `acknowledgement loop suppression`, `pending outbox reservation`.
+
+Candidates inspected:
+
+1. Local `dsh-session-navigation-host/src/attention.js` — deduplicates attention events by a stable key inside a 5-second window and lets a later epoch reuse the same message. Borrowable design: time-bounded dedupe with an explicit epoch boundary. Decision: **adapt** the window boundary, not the attention-specific payload.
+2. Local `free-gateway-suite/packages/gateway/src/index.js` — enforces RPM limits before dispatch and returns structured rate-limit errors. Borrowable design: reject before side effects, with a stable machine-readable reason. Decision: **adapt** the pre-dispatch gate; no gateway dependency.
+3. Local `dsh-connect-doubao-plus-pi-ai-1.3/src/doubao-upstream.ts` — uses cooldown/circuit-breaker state after repeated upstream failures. Borrowable design: cooldown belongs to the failing route/pair, not to every caller. Decision: **adapt** pair-scoped cooldown; no provider-specific code.
+4. Standard atomic outbox/idempotent-consumer pattern — persist a pending reservation before side effects, then persist completion; consumers dedupe by message id. Decision: **reimplement** the narrow reservation half inside the existing JSON store because DSH Relay has exactly one host-side dispatch point and no external broker.
+
+Decision: reimplement a small deterministic guard module with no new dependency. It combines normalized content fingerprints, sender/target/global windows, pair and directed-cycle detection, TTL silence, and atomic pending reservation. The existing Relay receipt log remains the audit surface.
+
+Rejected for code: introducing a general workflow engine, external database, or new network service for a single-host tool would add more failure modes than it removes.
+
 ## Rejected alternatives
 
 - Do not use `sessionController.prompt`: it records `user-rpc`, which would misattribute non-human input as the owner.

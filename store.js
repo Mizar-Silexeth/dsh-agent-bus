@@ -6,8 +6,8 @@ import { copyFile, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/p
 import path from 'node:path'
 
 const STATE_VERSION = 1
-const LOCK_STALE_MS = 30_000
-const LOCK_WAIT_MS = 10_000
+const LOCK_STALE_MS = 120_000
+const LOCK_WAIT_MS = 30_000
 
 export function emptyBusState() {
   return {
@@ -15,6 +15,8 @@ export function emptyBusState() {
     notices: [],
     policy: null,
     relays: [],
+    silences: [],
+    acks: [],
     events: [],
   }
 }
@@ -57,6 +59,35 @@ function validRelay(relay) {
     && (relay.updatedAt === undefined || validTimestamp(relay.updatedAt))
     && (relay.messageId === undefined || typeof relay.messageId === 'string')
     && (relay.error === undefined || typeof relay.error === 'string')
+    && (relay.contentHash === undefined || typeof relay.contentHash === 'string')
+    && (relay.messageClass === undefined || ['ack', 'silence', 'message'].includes(relay.messageClass))
+    && (relay.chars === undefined || (Number.isSafeInteger(relay.chars) && relay.chars >= 0))
+    && (relay.requestFingerprint === undefined || typeof relay.requestFingerprint === 'string')
+    && (relay.clientRequestId === undefined || typeof relay.clientRequestId === 'string')
+}
+
+function validSilence(silence) {
+  return isRecord(silence)
+    && typeof silence.id === 'string'
+    && typeof silence.from === 'string'
+    && typeof silence.to === 'string'
+    && typeof silence.reason === 'string'
+    && validTimestamp(silence.createdAt)
+    && validTimestamp(silence.expiresAt)
+    && silence.expiresAt > silence.createdAt
+}
+
+function validAck(ack) {
+  return isRecord(ack)
+    && typeof ack.id === 'string'
+    && typeof ack.from === 'string'
+    && typeof ack.to === 'string'
+    && typeof ack.requestId === 'string'
+    && ['accepted', 'rejected', 'stopped', 'done', 'needs-info'].includes(ack.decision)
+    && (ack.note === undefined || typeof ack.note === 'string')
+    && (ack.fingerprint === undefined || typeof ack.fingerprint === 'string')
+    && (ack.delivered === undefined || typeof ack.delivered === 'boolean')
+    && validTimestamp(ack.createdAt)
 }
 
 function validEvent(event) {
@@ -73,11 +104,19 @@ function validateState(value) {
   if (!Array.isArray(value.notices) || !value.notices.every(validNotice)) throw new Error('invalid notices')
   if (!validPolicy(value.policy)) throw new Error('invalid policy')
   if (!Array.isArray(value.relays) || !value.relays.every(validRelay)) throw new Error('invalid relays')
+  if (value.silences !== undefined && (!Array.isArray(value.silences) || !value.silences.every(validSilence))) {
+    throw new Error('invalid silences')
+  }
+  if (value.acks !== undefined && (!Array.isArray(value.acks) || !value.acks.every(validAck))) {
+    throw new Error('invalid acks')
+  }
   if (value.events !== undefined && (!Array.isArray(value.events) || !value.events.every(validEvent))) {
     throw new Error('invalid events')
   }
   const draft = structuredClone(value)
   draft.relays = draft.relays.map(relay => ({ ...relay, updatedAt: relay.updatedAt ?? relay.createdAt }))
+  draft.silences ??= []
+  draft.acks ??= []
   draft.events ??= []
   return draft
 }
@@ -166,9 +205,10 @@ async function releaseLock(lock) {
   }
 }
 
-export function createBusStore(filePath, { onWarning, maxRelays = 200, maxEvents = 500 } = {}) {
+export function createBusStore(filePath, { onWarning, maxRelays = 200, maxAcks = 500, maxEvents = 500 } = {}) {
   let state = emptyBusState()
   let stateMtime = 0
+  let degraded = false
 
   function loadInitial() {
     if (!existsSync(filePath)) return
@@ -176,6 +216,7 @@ export function createBusStore(filePath, { onWarning, maxRelays = 200, maxEvents
       state = validateState(JSON.parse(readFileSync(filePath, 'utf8')))
       stateMtime = statSync(filePath).mtimeMs
     } catch (error) {
+      degraded = true
       backupCorruptFile(filePath, onWarning)
       onWarning?.(`agent-bus: starting with empty state after invalid ${filePath}: ${String(error)}`)
       state = emptyBusState()
@@ -186,8 +227,10 @@ export function createBusStore(filePath, { onWarning, maxRelays = 200, maxEvents
   function refreshFromDisk() {
     if (!existsSync(filePath)) {
       if (stateMtime !== 0) {
+        degraded = true
         state = emptyBusState()
         stateMtime = 0
+        onWarning?.(`agent-bus: state file disappeared; Relay guards are degraded: ${filePath}`)
       }
       return
     }
@@ -197,8 +240,9 @@ export function createBusStore(filePath, { onWarning, maxRelays = 200, maxEvents
       state = validateState(JSON.parse(readFileSync(filePath, 'utf8')))
       stateMtime = mtime
     } catch (error) {
+      degraded = true
       stateMtime = mtime
-      onWarning?.(`agent-bus: keeping last known good state after invalid external write: ${String(error)}`)
+      onWarning?.(`agent-bus: keeping last known good state after invalid external write; Relay guards are degraded: ${String(error)}`)
     }
   }
 
@@ -215,8 +259,11 @@ export function createBusStore(filePath, { onWarning, maxRelays = 200, maxEvents
       try {
         refreshFromDisk()
         const draft = structuredClone(state)
+        const now = Date.now()
+        draft.silences = (draft.silences ?? []).filter(silence => silence.expiresAt > now)
         const result = await mutator(draft)
         if (draft.relays.length > maxRelays) draft.relays = draft.relays.slice(-maxRelays)
+        if (draft.acks.length > maxAcks) draft.acks = draft.acks.slice(-maxAcks)
         if (draft.events.length > maxEvents) draft.events = draft.events.slice(-maxEvents)
         await writeAtomic(filePath, draft)
         state = draft
@@ -234,6 +281,9 @@ export function createBusStore(filePath, { onWarning, maxRelays = 200, maxEvents
     getState() {
       refreshFromDisk()
       return state
+    },
+    isDegraded() {
+      return degraded
     },
     mutate,
     async close() {

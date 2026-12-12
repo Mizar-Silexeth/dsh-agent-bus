@@ -5,10 +5,12 @@ import {
   boundedTimerDelay,
   createNotice,
   createPolicy,
+  createRelayAckMessage,
   createRelayMessage,
   parseDuration,
   renderNotices,
   renderPolicy,
+  renderRelayProtocol,
   requireText,
 } from '../bus.js'
 
@@ -50,6 +52,13 @@ test('policy rendering is explicit and standing until cleared', () => {
   assert.equal(renderPolicy(null), '')
 })
 
+test('relay protocol text forbids acknowledgement loops and explains delivery modes', () => {
+  const text = renderRelayProtocol()
+  assert.match(text, /Never send pure acknowledgements/)
+  assert.match(text, /If a Relay asks you to stop, remain silent/)
+  assert.match(text, /Use inject for non-urgent context/)
+})
+
 test('relay message carries agent-message source and sender identity', () => {
   const message = createRelayMessage({
     messageId: 'm1',
@@ -65,6 +74,21 @@ test('relay message carries agent-message source and sender identity', () => {
   })
   assert.match(message.content[0].text, /Agent Alpha \(session-a\) sent a message via Relay/)
   assert.match(message.content[0].text, /Please review the patch/)
+})
+
+test('structured Relay acknowledgement carries request and decision without free-text approval ambiguity', () => {
+  const message = createRelayAckMessage({
+    messageId: 'ack-m1',
+    senderSessionId: 'session-a',
+    senderName: 'Alpha',
+    requestId: 'request-1',
+    decision: 'stopped',
+    note: 'Done.',
+  })
+  assert.equal(message.source.form, 'relay-ack')
+  assert.match(message.content[0].text, /request_id: request-1/)
+  assert.match(message.content[0].text, /decision: stopped/)
+  assert.match(message.content[0].text, /note: Done\./)
 })
 
 test('text validation rejects blank and oversized values', () => {

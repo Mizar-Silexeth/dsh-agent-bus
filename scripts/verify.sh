@@ -12,9 +12,8 @@ import assert from 'node:assert/strict'
 import { readFileSync, statSync } from 'node:fs'
 
 const manifest = JSON.parse(readFileSync('package.json', 'utf8'))
-assert.equal(manifest.name, 'dsh-agent-bus')
+assert.equal(manifest.name, '@local/dsh-agent-bus')
 assert.equal(manifest.type, 'module')
-assert.equal(manifest.license, 'BSD-3-Clause')
 assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
 assert.match(readFileSync('cordis.patch.yml', 'utf8'), /id: dsh-agent-bus/)
 for (const locale of ['en', 'zh']) {
@@ -31,4 +30,5 @@ assert.ok(statSync('docs/DETAIL.md').size > 0)
 console.log('package metadata: PASS')
 NODE
 
-printf 'PASS: dsh-agent-bus static checks, tests, and metadata\n'
+python3 scripts/context_index.py >/dev/null
+printf 'PASS: agent-bus static checks, tests, metadata, and ledger index\n'

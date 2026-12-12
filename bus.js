@@ -107,6 +107,19 @@ export function renderPolicy(policy) {
   ].join('\n')
 }
 
+export function renderRelayProtocol() {
+  return [
+    'Inter-agent Relay protocol:',
+    '- HARD RULE (owner, 2026-12-07): agents must never use Relay to send to, wake, steer, inject into, interrupt, or pollute any other conversation, in any circumstance. The bus is sealed by default and relay_message calls are refused mechanically; do not retry, and do not seek side channels (task board reruns, GUI automation, teammate tools) to reach other sessions.',
+    '- End your turn and report to your own user instead. Only the owner may unseal the bus.',
+    '- Relay is for actionable tasks or explicitly requested status, not conversation.',
+    '- Never send pure acknowledgements such as “收到”, “OK”, or “已停止”; use relay_ack when a structured response is explicitly required.',
+    '- If a Relay asks you to stop, remain silent, or send no further messages, do not reply.',
+    '- Use inject for non-urgent context. Use queue only when the target must act, and steer only to interrupt incorrect in-flight behavior.',
+    '- If no reply was explicitly requested, finish locally and do not Relay an acknowledgement.',
+  ].join('\n')
+}
+
 export function createRelayMessage({ messageId, senderSessionId, senderName, text }) {
   const safeName = typeof senderName === 'string' && senderName.trim().length > 0
     ? senderName.trim()
@@ -123,6 +136,28 @@ export function createRelayMessage({ messageId, senderSessionId, senderName, tex
       Object.freeze({
         type: 'text',
         text: `Agent ${safeName} (${senderSessionId}) sent a message via Relay:\n${text}`,
+      }),
+    ]),
+  })
+}
+
+export function createRelayAckMessage({ messageId, senderSessionId, senderName, requestId, decision, note }) {
+  const safeName = typeof senderName === 'string' && senderName.trim().length > 0
+    ? senderName.trim()
+    : senderSessionId
+  const suffix = typeof note === 'string' && note.trim().length > 0 ? `\nnote: ${note.trim()}` : ''
+  return Object.freeze({
+    id: messageId,
+    role: 'user',
+    source: Object.freeze({
+      kind: 'agent-message',
+      form: 'relay-ack',
+      senderSessionId,
+    }),
+    content: Object.freeze([
+      Object.freeze({
+        type: 'text',
+        text: `Agent ${safeName} (${senderSessionId}) sent a structured Relay acknowledgement:\nrequest_id: ${requestId}\ndecision: ${decision}${suffix}`,
       }),
     ]),
   })
@@ -155,6 +190,23 @@ export function publicBusState(state, now = Date.now()) {
       createdAt: new Date(relay.createdAt).toISOString(),
       updatedAt: new Date(relay.updatedAt ?? relay.createdAt).toISOString(),
       error: relay.error ?? null,
+    })),
+    activeSilences: (state.silences ?? []).filter(silence => silence.expiresAt > now).map(silence => ({
+      id: silence.id,
+      from: silence.from,
+      to: silence.to,
+      reason: silence.reason,
+      createdAt: new Date(silence.createdAt).toISOString(),
+      expiresAt: new Date(silence.expiresAt).toISOString(),
+    })),
+    recentAcks: (state.acks ?? []).slice(-20).reverse().map(ack => ({
+      id: ack.id,
+      from: ack.from,
+      to: ack.to,
+      requestId: ack.requestId,
+      decision: ack.decision,
+      note: ack.note ?? null,
+      createdAt: new Date(ack.createdAt).toISOString(),
     })),
     recentEvents: state.events.slice(-20).reverse().map(event => ({
       id: event.id,

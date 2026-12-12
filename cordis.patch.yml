@@ -1,6 +1,6 @@
 - insert:
     - id: dsh-agent-bus
-      name: 'dsh-agent-bus'
+      name: '@local/dsh-agent-bus'
       config:
         enabled: true
         relayScope: all
@@ -9,5 +9,31 @@
         maxRelayChars: 16000
         maxSessions: 50
         maxRelays: 200
+        relayMessageMode: sealed
+        defaultDelivery: inject
+        maxRelaysPerWindow: 8
+        maxPairRelaysPerWindow: 4
+        maxGlobalRelaysPerWindow: 40
+        maxBroadcastTargetsPerWindow: 2
+        broadcastWindowMs: 3600000
+        maxInjectsPerTargetWindow: 32
+        maxInjectCharsPerTargetWindow: 128000
+        injectWindowMs: 300000
+        relayWindowMs: 300000
+        duplicateWindowMs: 600000
+        loopThreshold: 20
+        loopWindowMs: 600000
+        loopCooldownMs: 120000
+        maxCycleHops: 4
+        cycleRepeatThreshold: 2
+        maxSilencesPerWindow: 3
+        maxPairSilencesPerWindow: 2
+        maxGlobalSilencesPerWindow: 10
+        silenceWindowMs: 300000
+        silenceMs: 1800000
+        maxAcksPerWindow: 6
+        maxPairAcksPerWindow: 2
+        ackWindowMs: 300000
+        allowPureAcknowledgements: false
         maxActiveNotices: 20
         maxNoticeContextChars: 16000

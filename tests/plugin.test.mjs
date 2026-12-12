@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -141,9 +141,11 @@ function record(agent, extra = {}) {
 
 async function setup(t, config = {}, options = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'agent-bus-plugin-'))
-  const stateFile = path.join(root, 'state.json')
+  const stateFile = options.stateFile ?? path.join(root, 'state.json')
   const ctx = mockContext(options)
-  const dispose = await apply(ctx, { stateFile, ...config })
+  // The shipped default is sealed (post 2026-12-07 incident); the delivery
+  // machinery tests below exercise limited mode unless a test overrides it.
+  const dispose = await apply(ctx, { stateFile, relayMessageSealed: false, relayMessageMode: 'limited', ...config })
   t.after(async () => {
     await dispose()
     await rm(root, { recursive: true, force: true })
@@ -260,7 +262,7 @@ test('Relay resumes a cold target through sessionController', async t => {
       return { agent: target }
     },
   })
-  await ctx.toolDefinitions.get('relay_message').execute({ target_session_id: 'session-b', message: 'Resume and review.' }, { agent: sender, signal: signal(), callId: 'cold' })
+  await ctx.toolDefinitions.get('relay_message').execute({ target_session_id: 'session-b', message: 'Resume and review.', delivery: 'queue' }, { agent: sender, signal: signal(), callId: 'cold' })
   assert.equal(resumed, 1)
   assert.equal(target.calls[0].method, 'followup')
 })
@@ -439,4 +441,313 @@ test('Notice, Policy, and Relay writes append audit events', async t => {
   assert.equal(kinds.includes('notice.published'), true)
   assert.equal(kinds.includes('policy.published'), true)
   assert.equal(kinds.includes('relay.accepted'), true)
+})
+
+test('Relay defaults to inject so an omitted delivery mode never wakes the target', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx } = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  const receipt = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b',
+    message: 'Background context only.',
+  }, { agent: sender, signal: signal(), callId: 'default-inject' })
+  assert.equal(receipt.accepted, true)
+  assert.equal(receipt.delivery, 'inject')
+  assert.equal(target.calls.length, 1)
+  assert.equal(target.calls[0].method, 'inject')
+})
+
+test('Relay blocks pure acknowledgements and records a blocked audit event', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx, stateFile } = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  const receipt = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b',
+    message: '已停止',
+    delivery: 'queue',
+  }, { agent: sender, signal: signal(), callId: 'ack-1' })
+  assert.equal(receipt.accepted, false)
+  assert.equal(receipt.blocked, true)
+  assert.equal(receipt.reason, 'pure-acknowledgement')
+  assert.equal(target.calls.length, 0)
+  const state = JSON.parse(await readFile(stateFile, 'utf8'))
+  assert.equal(state.events.some(event => event.kind === 'relay.blocked' && event.data.reason === 'pure-acknowledgement'), true)
+})
+
+test('Relay blocks duplicate content even when the model changes request and call ids', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx } = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  const first = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b',
+    message: 'Please review the patch.',
+    delivery: 'queue',
+    request_id: 'review-1',
+  }, { agent: sender, signal: signal(), callId: 'call-1' })
+  const second = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b',
+    message: '  please   review the patch.  ',
+    delivery: 'queue',
+    request_id: 'review-2',
+  }, { agent: sender, signal: signal(), callId: 'call-2' })
+  assert.equal(first.accepted, true)
+  assert.equal(second.accepted, false)
+  assert.equal(second.reason, 'duplicate-content')
+  assert.equal(target.calls.length, 1)
+})
+
+test('Relay stop directive silences the reverse direction and survives restart', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const first = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  const stop = await first.ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b',
+    message: '请不要再发送任何后续消息，保持静默。',
+    delivery: 'steer',
+  }, { agent: sender, signal: signal(), callId: 'stop-1' })
+  assert.equal(stop.accepted, true)
+  assert.equal(target.calls.length, 1)
+  await first.dispose()
+
+  const second = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)], stateFile: first.stateFile })
+  const reply = await second.ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-a',
+    message: '我需要补充一个不同的技术状态。',
+    delivery: 'queue',
+  }, { agent: target, signal: signal(), callId: 'reply-1' })
+  assert.equal(reply.accepted, false)
+  assert.equal(reply.reason, 'silence-active')
+  assert.equal(sender.calls.length, 0)
+})
+
+test('Relay enforces the configured per-sender rate limit', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const firstTarget = createAgent('session-b', '/work/b', 'Beta')
+  const secondTarget = createAgent('session-c', '/work/c', 'Gamma')
+  const { ctx } = await setup(t, { maxRelaysPerWindow: 1, relayWindowMs: 60_000 }, {
+    agents: [sender, firstTarget, secondTarget],
+    records: [record(sender), record(firstTarget), record(secondTarget)],
+  })
+  const first = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b', message: 'task one', delivery: 'queue',
+  }, { agent: sender, signal: signal(), callId: 'rate-1' })
+  const second = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-c', message: 'task two', delivery: 'queue',
+  }, { agent: sender, signal: signal(), callId: 'rate-2' })
+  assert.equal(first.accepted, true)
+  assert.equal(second.accepted, false)
+  assert.equal(second.reason, 'sender-rate-limit')
+  assert.equal(firstTarget.calls.length, 1)
+  assert.equal(secondTarget.calls.length, 0)
+})
+
+test('cold inject is blocked without resuming the target Agent', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  let resumed = 0
+  const { ctx } = await setup(t, {}, {
+    agents: [sender],
+    records: [record(sender), record(target)],
+    resolveAgent: id => {
+      if (id !== 'session-b') return { error: { code: 'session/not-found' } }
+      resumed += 1
+      return { agent: target }
+    },
+  })
+  const receipt = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b',
+    message: 'Non-urgent context for a cold Session.',
+    delivery: 'inject',
+  }, { agent: sender, signal: signal(), callId: 'cold-inject' })
+  assert.equal(receipt.accepted, false)
+  assert.equal(receipt.reason, 'target-not-live')
+  assert.equal(resumed, 0)
+  assert.equal(target.calls.length, 0)
+})
+
+test('cold inject race after the initial live check never resumes the target', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  let resumed = 0
+  const { ctx } = await setup(t, {}, {
+    agents: [sender, target],
+    records: [record(sender), record(target)],
+    resolveAgent: id => {
+      resumed += 1
+      return { agent: target }
+    },
+  })
+  const originalGet = ctx.agents.get
+  let targetReads = 0
+  ctx.agents.get = id => {
+    if (id === 'session-b') {
+      targetReads += 1
+      if (targetReads === 1) return target
+      return undefined
+    }
+    return originalGet(id)
+  }
+  const receipt = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b', message: 'race context', delivery: 'inject',
+  }, { agent: sender, signal: signal(), callId: 'cold-inject-race' })
+  assert.equal(receipt.accepted, false)
+  assert.equal(receipt.reason, 'target-not-live')
+  assert.equal(resumed, 0)
+  assert.equal(target.calls.length, 0)
+})
+
+test('explicit request_id is sender-scoped and rejects payload conflicts', async t => {
+  const senderA = createAgent('session-a', '/work/a', 'Alpha')
+  const senderB = createAgent('session-b', '/work/b', 'Beta')
+  const target = createAgent('session-c', '/work/c', 'Gamma')
+  const { ctx } = await setup(t, {}, { agents: [senderA, senderB, target], records: [record(senderA), record(senderB), record(target)] })
+  const first = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-c', message: 'from A', delivery: 'queue', request_id: 'shared-id',
+  }, { agent: senderA, signal: signal(), callId: 'shared-call-a' })
+  const second = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-c', message: 'from B', delivery: 'queue', request_id: 'shared-id',
+  }, { agent: senderB, signal: signal(), callId: 'shared-call-b' })
+  assert.equal(first.accepted, true)
+  assert.equal(second.accepted, true)
+  await assert.rejects(
+    ctx.toolDefinitions.get('relay_message').execute({
+      target_session_id: 'session-c', message: 'different payload', delivery: 'queue', request_id: 'shared-id',
+    }, { agent: senderA, signal: signal(), callId: 'shared-call-a-2' }),
+    /conflicts with a different payload/,
+  )
+  assert.equal(target.calls.length, 2)
+})
+
+test('structured Relay acknowledgements inject without waking and are idempotent', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx, stateFile } = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  const args = { target_session_id: 'session-b', request_id: 'request-1', decision: 'stopped', note: 'Work is complete.' }
+  const first = await ctx.toolDefinitions.get('relay_ack').execute(args, { agent: sender, signal: signal(), callId: 'ack-call-1' })
+  const second = await ctx.toolDefinitions.get('relay_ack').execute(args, { agent: sender, signal: signal(), callId: 'ack-call-2' })
+  assert.equal(first.accepted, true)
+  assert.equal(first.delivered, true)
+  assert.equal(first.ackId, second.ackId)
+  assert.equal(target.calls.length, 1)
+  assert.equal(target.calls[0].method, 'inject')
+  assert.equal(target.calls[0].message.source.form, 'relay-ack')
+  await assert.rejects(
+    ctx.toolDefinitions.get('relay_ack').execute({ ...args, decision: 'accepted' }, { agent: sender, signal: signal(), callId: 'ack-call-3' }),
+    /conflicts with a different decision/,
+  )
+  const state = JSON.parse(await readFile(stateFile, 'utf8'))
+  assert.equal(state.acks.length, 1)
+  assert.equal(state.events.some(event => event.kind === 'relay.ack_delivered'), true)
+})
+
+test('structured Relay acknowledgements never resume a cold target', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  let resumed = 0
+  const { ctx } = await setup(t, {}, {
+    agents: [sender],
+    records: [record(sender), record(target)],
+    resolveAgent: id => {
+      resumed += 1
+      return { agent: target }
+    },
+  })
+  const receipt = await ctx.toolDefinitions.get('relay_ack').execute({
+    target_session_id: 'session-b', request_id: 'cold-ack', decision: 'done',
+  }, { agent: sender, signal: signal(), callId: 'cold-ack-call' })
+  assert.equal(receipt.accepted, true)
+  assert.equal(receipt.delivered, false)
+  assert.equal(resumed, 0)
+  assert.equal(target.calls.length, 0)
+})
+
+test('structured Relay acknowledgements have their own rate limit', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx } = await setup(t, { maxAcksPerWindow: 1, ackWindowMs: 60_000 }, { agents: [sender, target], records: [record(sender), record(target)] })
+  const first = await ctx.toolDefinitions.get('relay_ack').execute({
+    target_session_id: 'session-b', request_id: 'ack-1', decision: 'done',
+  }, { agent: sender, signal: signal(), callId: 'ack-rate-1' })
+  const second = await ctx.toolDefinitions.get('relay_ack').execute({
+    target_session_id: 'session-b', request_id: 'ack-2', decision: 'done',
+  }, { agent: sender, signal: signal(), callId: 'ack-rate-2' })
+  assert.equal(first.accepted, true)
+  assert.equal(second.accepted, false)
+  assert.equal(second.reason, 'ack-rate-limit')
+  assert.equal(target.calls.length, 1)
+})
+
+test('corrupt guard state fails closed instead of silently disabling spam protection', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agent-bus-plugin-corrupt-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const stateFile = path.join(root, 'state.json')
+  await writeFile(stateFile, '{broken', 'utf8')
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const ctx = mockContext({ agents: [sender, target], records: [record(sender), record(target)] })
+  const dispose = await apply(ctx, { stateFile, relayMessageSealed: false, relayMessageMode: 'limited' })
+  t.after(() => dispose())
+  const receipt = await ctx.toolDefinitions.get('relay_message').execute({
+    target_session_id: 'session-b', message: 'task after corruption', delivery: 'queue',
+  }, { agent: sender, signal: signal(), callId: 'corrupt-state' })
+  assert.equal(receipt.accepted, false)
+  assert.equal(receipt.reason, 'guard-state-unavailable')
+  assert.equal(target.calls.length, 0)
+})
+
+test('concurrent different-content Relays cannot exceed the sender budget', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const firstTarget = createAgent('session-b', '/work/b', 'Beta')
+  const secondTarget = createAgent('session-c', '/work/c', 'Gamma')
+  const { ctx } = await setup(t, { maxRelaysPerWindow: 1, relayWindowMs: 60_000 }, {
+    agents: [sender, firstTarget, secondTarget],
+    records: [record(sender), record(firstTarget), record(secondTarget)],
+  })
+  const receipts = await Promise.all([
+    ctx.toolDefinitions.get('relay_message').execute({
+      target_session_id: 'session-b', message: 'concurrent task one', delivery: 'queue', request_id: 'different-1',
+    }, { agent: sender, signal: signal(), callId: 'different-call-1' }),
+    ctx.toolDefinitions.get('relay_message').execute({
+      target_session_id: 'session-c', message: 'concurrent task two', delivery: 'queue', request_id: 'different-2',
+    }, { agent: sender, signal: signal(), callId: 'different-call-2' }),
+  ])
+  assert.equal(receipts.filter(receipt => receipt.accepted).length, 1)
+  assert.equal(receipts.filter(receipt => receipt.reason === 'sender-rate-limit').length, 1)
+  assert.equal(firstTarget.calls.length + secondTarget.calls.length, 1)
+})
+
+test('concurrent duplicate Relays reserve atomically and deliver only once', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx } = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  const args = { target_session_id: 'session-b', message: 'Please review concurrently.', delivery: 'queue' }
+  const receipts = await Promise.all([
+    ctx.toolDefinitions.get('relay_message').execute({ ...args, request_id: 'concurrent-1' }, { agent: sender, signal: signal(), callId: 'concurrent-call-1' }),
+    ctx.toolDefinitions.get('relay_message').execute({ ...args, request_id: 'concurrent-2' }, { agent: sender, signal: signal(), callId: 'concurrent-call-2' }),
+  ])
+  assert.equal(receipts.filter(receipt => receipt.accepted).length, 1)
+  assert.equal(receipts.filter(receipt => receipt.reason === 'duplicate-content').length, 1)
+  assert.equal(target.calls.length, 1)
+})
+
+test('sealed default mechanically refuses relay_message for every delivery mode', async t => {
+  const sender = createAgent('session-a', '/work/a', 'Alpha')
+  const target = createAgent('session-b', '/work/b', 'Beta')
+  const { ctx } = await setup(t, {}, { agents: [sender, target], records: [record(sender), record(target)] })
+  // setup() unseals for machinery tests; re-apply with shipped defaults.
+  const { ctx: sealedCtx } = await setup(t, { relayMessageSealed: true }, {
+    agents: [sender, target], records: [record(sender), record(target)],
+  })
+  for (const delivery of ['inject', 'queue', 'steer']) {
+    const receipt = await sealedCtx.toolDefinitions.get('relay_message').execute({
+      target_session_id: 'session-b', message: `freeze notice ${delivery}`, delivery,
+    }, { agent: sender, signal: signal(), callId: `seal-${delivery}` })
+    assert.equal(receipt.accepted, false, delivery)
+    assert.equal(receipt.blocked, true, delivery)
+    assert.match(receipt.reason, /^relay-message-sealed/, delivery)
+  }
+  assert.equal(target.calls.length, 0)
+  const events = sealedCtx.__store === undefined ? [] : []
+  void events
+  void ctx
 })
