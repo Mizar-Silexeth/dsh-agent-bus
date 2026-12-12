@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 
 export const DEFAULT_GUARD_CONFIG = Object.freeze({
-  // INCIDENT L-2026-12-07-02: an agent fan-out broadcast "freeze" notice to 21
+  // INCIDENT (local id withheld): an agent fan-out broadcast "freeze" notice to 21
   // independent Sessions inside two minutes (one message per target slipped past
   // every per-pair limit). Cross-session wake delivery is sealed by default now.
   relayMessageMode: 'sealed',
